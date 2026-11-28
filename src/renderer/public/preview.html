@@ -1,0 +1,1085 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="UTF-8" />
+    <!--
+      Security for the learner's page:
+      - no network at all (default-src 'none'), which also matches "works offline"
+      - inline scripts and styles are allowed, because that's how we put the learner's code in
+      - 'unsafe-eval' lets the checker read the learner's variables (see readGlobal below).
+        This is safe here: this page is sandboxed and can't reach the app.
+      - images: data: URLs, and the sample pictures next to this file ('self'),
+        so <img src="cat.jpg"> works. 'self' is only the app's own folder, never the internet.
+    -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval'; style-src 'unsafe-inline'; img-src data: 'self'; font-src data:"
+    />
+  </head>
+  <body>
+    <!--
+      This code is NOT run here (type="text/plain").
+      It's copied to the top of the learner's page, so it runs before their code.
+      It sends console messages and errors to the app, and remembers them for the checks.
+    -->
+    <script type="text/plain" id="capture-code">
+      (function () {
+        // Remembered for the checks (console-includes, no-errors).
+        // defineProperty hides them a little, so they don't clash with the learner's names.
+        var consoleHistory = []
+        var errorHistory = []
+        Object.defineProperty(window, '__previewConsole', { value: consoleHistory })
+        Object.defineProperty(window, '__previewErrors', { value: errorHistory })
+
+        function sendToApp(message) {
+          parent.postMessage(message, '*')
+        }
+
+        // Turns any value into readable text: "hi", 42, {"a":1}, [1,2]…
+        function toText(value) {
+          if (typeof value === 'string') {
+            return value
+          }
+          // An Error would become "{}" as JSON. Show its name and message instead.
+          if (value instanceof Error) {
+            return value.name + ': ' + value.message
+          }
+          try {
+            var json = JSON.stringify(value)
+            if (json !== undefined) {
+              return json
+            }
+          } catch (error) {
+            // Some objects can't become JSON (for example a page element). Use String below.
+          }
+          return String(value)
+        }
+
+        // Where did the error happen?
+        // The learner's JS file is marked with "sourceURL" (see buildPage), so the browser
+        // reports its name, like "script.js". Scripts written inside the HTML report this
+        // page's own address instead, with lines counted from the start of that script tag.
+        function findLocation(fileName, line) {
+          if (!line) {
+            return ''
+          }
+          // Our own module helper (React lessons): not a place the learner can fix.
+          if (fileName === 'preview-modules') {
+            return ''
+          }
+          // TypeScript and JSX: the app adds the line (see reportError).
+          if (isCompiledFile(fileName)) {
+            return fileName
+          }
+          if (fileName && fileName.indexOf('preview.html') === -1) {
+            // - 1 because the first line of that script is the sourceURL line we added.
+            return fileName + ', line ' + (line - 1)
+          }
+          return 'your HTML, line ' + line + ' of a script tag'
+        }
+
+        // TypeScript and JSX run as compiled JavaScript, whose lines don't match the file
+        // the learner wrote. For those we send the compiled line, and the app finds the
+        // learner's line with the "source map" (see runners/sourceMap.ts).
+        function isCompiledFile(fileName) {
+          return /\.(tsx?|jsx)$/.test(fileName)
+        }
+
+        // The first place in the error's stack that is one of the learner's files, like
+        // "App.jsx:5:11" or "hooks/useProducts.js:3:9". When React passes an error on, the
+        // event points at React's own code, but the stack still shows where it really started.
+        function findLearnerPlace(error) {
+          var stack = error && error.stack ? String(error.stack) : ''
+          var match = stack.match(/([\w./-]+\.(?:jsx|tsx?|js)):(\d+):(\d+)/)
+          if (!match) {
+            return null
+          }
+          return { fileName: match[1], line: Number(match[2]), column: Number(match[3]) }
+        }
+
+        function reportError(message, fileName, line, column, error) {
+          // Syntax errors get a confusing extra start because of how the page is written. Remove it.
+          message = message.replace("Failed to execute 'write' on 'Document': ", '')
+          errorHistory.push(message)
+          var place = findLearnerPlace(error) || { fileName: fileName, line: line, column: column }
+          var report = { type: 'error', message: message, location: findLocation(place.fileName, place.line) }
+          if (place.fileName && place.line) {
+            // The app may know better (compiled files): it gets the file and the code line too.
+            // - 1: the first line of every script is the sourceURL line we added.
+            report.file = place.fileName
+            report.compiledLine = place.line - 1
+            report.compiledColumn = place.column - 1 // the source map counts columns from 0
+          }
+          sendToApp(report)
+        }
+
+        // console.log("Hi %s!", "Ana") prints "Hi Ana!": each %s takes the next value.
+        // (React writes its warnings this way.)
+        function formatArguments(args) {
+          var parts = []
+          var nextIndex = 0
+          if (typeof args[0] === 'string' && /%[sdifoO]/.test(args[0])) {
+            nextIndex = 1
+            var first = args[0].replace(/%[sdifoO]/g, function () {
+              var value = args[nextIndex]
+              nextIndex++
+              return toText(value)
+            })
+            parts.push(first)
+          }
+          for (var i = nextIndex; i < args.length; i++) {
+            parts.push(toText(args[i]))
+          }
+          return parts.join(' ')
+        }
+
+        // Replace console.log (and friends) with a version that also tells the app.
+        var levels = ['log', 'info', 'warn', 'error']
+        levels.forEach(function (level) {
+          var original = console[level]
+          console[level] = function () {
+            var text = formatArguments(arguments)
+            consoleHistory.push(text)
+            sendToApp({ type: 'console', level: level, text: text })
+            original.apply(console, arguments)
+          }
+        })
+
+        // Errors the learner's code didn't catch.
+        window.addEventListener('error', function (event) {
+          reportError(event.message, event.filename, event.lineno, event.colno, event.error)
+        })
+
+        // A picture that can't be found (usually a typo in its name).
+        // These errors don't bubble up like the ones above, so we listen on the way down (true).
+        window.addEventListener('error', function (event) {
+          var element = event.target
+          if (!element || element.tagName !== 'IMG') {
+            return
+          }
+          sendToApp({
+            type: 'console',
+            level: 'warn',
+            text: 'The picture "' + element.getAttribute('src') + '" could not be found. ' +
+              'Pictures you can use here: cat.jpg, dog.jpg, beach.jpg, mountains.jpg, pizza.jpg, team.jpg, me.jpg'
+          })
+        }, true)
+        window.addEventListener('unhandledrejection', function (event) {
+          reportError('Uncaught (in promise) ' + toText(event.reason), '', 0, 0, event.reason)
+        })
+
+        // ---- Waiting for "later" work: timers and fetches ----
+        // Some code changes the page LATER (setTimeout, fetch). The checks must wait for it.
+        // So we count the work still waiting. The checker reads the count, and uses the
+        // real setTimeout for its own waiting (so its waits aren't counted).
+        var pendingWork = 0
+        var realSetTimeout = window.setTimeout
+        var realClearTimeout = window.clearTimeout
+        Object.defineProperty(window, '__previewPendingWork', { get: function () { return pendingWork } })
+        Object.defineProperty(window, '__previewRealSetTimeout', { value: realSetTimeout })
+
+        // Timers of 2 seconds or less are counted. Longer ones (or a clock that keeps
+        // restarting itself) would make the checks wait too long.
+        var countedTimers = {} // timer id → true while it's waiting
+        window.setTimeout = function (callback, delay) {
+          var extraArguments = Array.prototype.slice.call(arguments, 2)
+          var timerId = realSetTimeout(function () {
+            if (countedTimers[timerId]) {
+              delete countedTimers[timerId]
+              pendingWork--
+            }
+            if (typeof callback === 'function') {
+              callback.apply(window, extraArguments)
+            }
+          }, delay)
+          if (!delay || delay <= 2000) {
+            countedTimers[timerId] = true
+            pendingWork++
+          }
+          return timerId
+        }
+        window.clearTimeout = function (timerId) {
+          if (countedTimers[timerId]) {
+            delete countedTimers[timerId]
+            pendingWork--
+          }
+          realClearTimeout(timerId)
+        }
+
+        // ---- The practice API ----
+        // The preview has no internet. Instead, fetch() talks to a pretend server that
+        // answers like a real one (after a short wait), at https://api.example.com.
+        var PRACTICE_API = 'https://api.example.com'
+        var FETCH_DELAY_MS = 250
+        // Every request, like "GET /products". Checks read it, for example to spot an
+        // effect that loads again and again.
+        var requestLog = []
+        Object.defineProperty(window, '__previewRequests', { value: requestLog })
+
+        window.fetch = function (resource, options) {
+          var url = typeof resource === 'string' ? resource : String(resource && resource.url)
+          var method = String((options && options.method) || 'GET').toUpperCase()
+          var body = options ? options.body : undefined
+          pendingWork++
+          return new Promise(function (resolve, reject) {
+            realSetTimeout(function () {
+              pendingWork--
+              var address = readAddress(url)
+              if (!address || address.origin !== PRACTICE_API) {
+                sendToApp({
+                  type: 'console',
+                  level: 'warn',
+                  text: 'The preview has no internet, so "' + url + '" can\'t be loaded. ' +
+                    'Use the practice API instead, like ' + PRACTICE_API + '/users'
+                })
+                reject(new TypeError('Failed to fetch'))
+                return
+              }
+              requestLog.push(method + ' ' + address.pathname + address.search)
+              var answer = answerPracticeRequest(method, address, body)
+              // Like the browser's Network tab: show each request in the console.
+              sendToApp({ type: 'console', level: 'info', text: '🌐 ' + method + ' ' + address.pathname + address.search + ' → ' + answer.status })
+              resolve(new Response(JSON.stringify(answer.data), {
+                status: answer.status,
+                headers: { 'Content-Type': 'application/json' }
+              }))
+            }, FETCH_DELAY_MS)
+          })
+        }
+
+        // "/users" or a full address → a URL object. null if it isn't an address at all.
+        function readAddress(url) {
+          try {
+            return new URL(url, PRACTICE_API)
+          } catch (error) {
+            return null
+          }
+        }
+
+        // The pretend server: what each address answers. (The data is the same every run.)
+        function answerPracticeRequest(method, address, body) {
+          var path = address.pathname.replace(/\/$/, '') // "/users/" → "/users"
+          var users = [
+            { id: 1, name: 'Ana Silva', email: 'ana@example.com', city: 'Lisbon' },
+            { id: 2, name: 'Ben Carter', email: 'ben@example.com', city: 'London' },
+            { id: 3, name: 'Chen Wei', email: 'chen@example.com', city: 'Tokyo' },
+            { id: 4, name: 'Dana Kim', email: 'dana@example.com', city: 'Seoul' },
+            { id: 5, name: 'Eli Cohen', email: 'eli@example.com', city: 'Haifa' }
+          ]
+          var products = [
+            { id: 1, name: 'Keyboard', price: 49 },
+            { id: 2, name: 'Mouse', price: 19 },
+            { id: 3, name: 'Monitor', price: 199 }
+          ]
+          var todos = [
+            { id: 1, title: 'Learn HTML', done: true },
+            { id: 2, title: 'Learn CSS', done: true },
+            { id: 3, title: 'Learn fetch', done: false }
+          ]
+          var weather = {
+            lisbon: { city: 'Lisbon', temperature: 21, sky: 'sunny' },
+            london: { city: 'London', temperature: 14, sky: 'rainy' },
+            tokyo: { city: 'Tokyo', temperature: 18, sky: 'cloudy' }
+          }
+
+          if (path === '/users' && method === 'GET') {
+            var search = (address.searchParams.get('search') || '').toLowerCase()
+            var found = users.filter(function (user) { return user.name.toLowerCase().indexOf(search) !== -1 })
+            return { status: 200, data: found }
+          }
+          var userMatch = path.match(/^\/users\/(\d+)$/)
+          if (userMatch && method === 'GET') {
+            var user = users.find(function (item) { return item.id === Number(userMatch[1]) })
+            return user ? { status: 200, data: user } : { status: 404, data: { error: 'User not found' } }
+          }
+          if (path === '/products' && method === 'GET') {
+            return { status: 200, data: products }
+          }
+          if (path === '/products' && method === 'POST') {
+            return answerNewProduct(body)
+          }
+          if (path === '/todos' && method === 'GET') {
+            return { status: 200, data: todos }
+          }
+          if (path === '/todos' && method === 'POST') {
+            return answerNewTodo(body)
+          }
+          if (path === '/weather' && method === 'GET') {
+            var city = weather[(address.searchParams.get('city') || '').toLowerCase()]
+            return city ? { status: 200, data: city } : { status: 404, data: { error: 'City not found' } }
+          }
+          if (path === '/broken') {
+            return { status: 500, data: { error: 'The server had a problem' } }
+          }
+          return { status: 404, data: { error: 'Not found' } }
+        }
+
+        // POST /todos with a JSON body like {"title": "Buy milk"} → the saved todo, with id 4.
+        function answerNewTodo(body) {
+          var newTodo
+          try {
+            newTodo = JSON.parse(body)
+          } catch (error) {
+            return { status: 400, data: { error: 'The body must be JSON, like {"title": "Buy milk"}' } }
+          }
+          if (!newTodo || typeof newTodo.title !== 'string' || newTodo.title === '') {
+            return { status: 400, data: { error: 'A todo needs a title' } }
+          }
+          return { status: 201, data: { id: 4, title: newTodo.title, done: false } }
+        }
+
+        // POST /products with {"name": "Lamp", "price": 25} → the saved product, with id 4.
+        function answerNewProduct(body) {
+          var newProduct
+          try {
+            newProduct = JSON.parse(body)
+          } catch (error) {
+            return { status: 400, data: { error: 'The body must be JSON, like {"name": "Lamp", "price": 25}' } }
+          }
+          if (!newProduct || typeof newProduct.name !== 'string' || newProduct.name === '') {
+            return { status: 400, data: { error: 'A product needs a name' } }
+          }
+          return { status: 201, data: { id: 4, name: newProduct.name, price: Number(newProduct.price) || 0 } }
+        }
+
+        // alert() doesn't work in a sandboxed preview. Show the message in the console instead.
+        window.alert = function (message) {
+          sendToApp({ type: 'console', level: 'info', text: '🔔 alert: ' + toText(message) })
+        }
+
+        // Links and forms would load another page into the preview (and break it).
+        // Stop them, and say where they would go.
+        document.addEventListener('click', function (event) {
+          var link = event.target.closest ? event.target.closest('a[href]') : null
+          // A link the page's own code already handled (like a router's <Link>) is fine.
+          if (link && !event.defaultPrevented) {
+            event.preventDefault()
+            sendToApp({ type: 'console', level: 'info', text: 'This link would open: ' + link.getAttribute('href') })
+          }
+        })
+        document.addEventListener('submit', function (event) {
+          // If the learner's code already handled the form (preventDefault), say nothing.
+          if (event.defaultPrevented) {
+            return
+          }
+          event.preventDefault()
+          sendToApp({ type: 'console', level: 'info', text: 'The form was sent! (In the preview, forms don\'t go anywhere.)' })
+        })
+      })()
+    </script>
+
+    <!--
+      Also NOT run here. Copied into testing lessons only, called with the test files' names.
+      Loads each test file (its describe / it calls register the tests), runs all the tests,
+      then shows a report on the page and sends each result to the app's console.
+    -->
+    <script type="text/plain" id="tester-code">
+      function (testFiles) {
+        // One test file at a time: start fresh, load it (its describe / it calls register its
+        // tests), run its tests. Like Vitest, where every test file runs on its own.
+        async function runTestFile(file) {
+          window.__previewResetModules()
+          var slash = file.lastIndexOf('/')
+          // vi.mock paths in this file are relative to its folder.
+          window.__previewCurrentTestFolder = slash === -1 ? '' : file.slice(0, slash)
+          try {
+            require('./' + file)
+          } catch (error) {
+            await window.__previewRunAllTests() // (forgets any tests it registered before crashing)
+            return [{ name: file + ' (the file could not run)', passed: false, error: String(error && error.message || error) }]
+          }
+          return window.__previewRunAllTests()
+        }
+
+        async function runAllTestFiles() {
+          var allResults = []
+          for (var i = 0; i < testFiles.length; i++) {
+            allResults = allResults.concat(await runTestFile(testFiles[i]))
+          }
+          return allResults
+        }
+
+        function tellApp(result) {
+          var text = (result.passed ? '✅ ' : '❌ ') + result.name
+          if (!result.passed) {
+            text += ' - ' + result.error
+          }
+          parent.postMessage({ type: 'console', level: result.passed ? 'info' : 'error', text: text }, '*')
+        }
+
+        // A simple report on the page, so the preview shows what happened.
+        function showReport(results) {
+          var passedCount = results.filter(function (result) { return result.passed }).length
+          var report = document.createElement('div')
+          report.id = 'test-report'
+          report.style.cssText = 'font-family: system-ui, sans-serif; padding: 12px; font-size: 14px'
+          var heading = document.createElement('h2')
+          heading.style.cssText = 'font-size: 16px; margin: 0 0 8px'
+          heading.textContent = 'Tests: ' + passedCount + ' passed, ' + (results.length - passedCount) + ' failed'
+          report.appendChild(heading)
+          results.forEach(function (result) {
+            var line = document.createElement('div')
+            line.style.cssText = 'margin: 4px 0'
+            line.textContent = (result.passed ? '✅ ' : '❌ ') + result.name
+            if (!result.passed) {
+              var reason = document.createElement('div')
+              reason.style.cssText = 'color: #b91c1c; font-size: 12px; margin-left: 22px; white-space: pre-wrap'
+              reason.textContent = result.error
+              line.appendChild(reason)
+            }
+            report.appendChild(line)
+          })
+          document.body.appendChild(report)
+        }
+
+        window.__previewTestsDone = runAllTestFiles().then(function (allResults) {
+          window.__previewTestResults = allResults
+          allResults.forEach(tellApp)
+          showReport(allResults)
+        })
+      }
+    </script>
+
+    <!--
+      Also NOT run here. Copied into React lessons only.
+      A tiny "require", so the learner's files can import each other:
+        import App from './App'                   finds App.jsx (next to this file)
+        import { getProducts } from '../api/products'  finds api/products.js (one folder up)
+        import { useState } from 'react'          finds React (from the React runtime)
+      buildPage() wraps each compiled file in __previewDefine(...).
+    -->
+    <script type="text/plain" id="module-code">
+      (function () {
+        var fileFunctions = {} // "hooks/useProducts" → a function that runs hooks/useProducts.js
+        var loadedFiles = {} // "hooks/useProducts" → { exports: … }, once that file has run
+
+        // "hooks/useProducts.js" (or .jsx, .ts, .tsx) → "hooks/useProducts"
+        function withoutExtension(path) {
+          return path.replace(/\.(jsx|js|tsx|ts)$/, '')
+        }
+
+        // "hooks/useProducts" → "hooks". A file at the top has the folder "".
+        function folderOf(fileKey) {
+          var slash = fileKey.lastIndexOf('/')
+          if (slash === -1) {
+            return ''
+          }
+          return fileKey.slice(0, slash)
+        }
+
+        // Follows an import path, step by step, starting in the importing file's folder.
+        // From the folder "hooks": "../api/products" → "api/products", "./format" → "hooks/format".
+        function resolvePath(fromFolder, importPath) {
+          var folders = fromFolder === '' ? [] : fromFolder.split('/')
+          var steps = importPath.split('/')
+          for (var i = 0; i < steps.length; i++) {
+            var step = steps[i]
+            if (step === '.' || step === '') {
+              continue // "." = this folder
+            }
+            if (step === '..') {
+              folders.pop() // ".." = one folder up
+              continue
+            }
+            folders.push(step)
+          }
+          return withoutExtension(folders.join('/'))
+        }
+
+        // Each file gets its own require, so "./x" means "next to THIS file".
+        // Testing lessons: vi.mock('../api/products', factory) puts a fake here. Anyone who then
+        // imports that file gets what the factory returns, instead of the real file.
+        var mockFactories = {} // "features/products/api/products" → factory
+        var mockResults = {} // the factory's result, made once
+
+        // Testing lessons: each test file starts fresh, like in Vitest - its own fakes, and
+        // its own copy of every file (a file's state from one test file doesn't leak into the next).
+        window.__previewResetModules = function () {
+          loadedFiles = {}
+          mockFactories = {}
+          mockResults = {}
+        }
+
+        // Called by vi.mock (see test-runtime.ts). Paths are relative to the test file that
+        // is being loaded (window.__previewCurrentTestFolder, set by the code that runs the tests).
+        window.__previewMockModule = function (importPath, factory) {
+          var isFilePath = importPath.charAt(0) === '.'
+          var key = isFilePath ? resolvePath(window.__previewCurrentTestFolder || '', importPath) : importPath
+          mockFactories[key] = factory
+        }
+
+        function getMock(key) {
+          if (!(key in mockResults)) {
+            mockResults[key] = mockFactories[key]()
+          }
+          return mockResults[key]
+        }
+
+        function makeRequire(fromFolder) {
+          return function require(importPath) {
+            if (mockFactories[importPath]) {
+              return getMock(importPath)
+            }
+            if (window.__previewModules[importPath]) {
+              return window.__previewModules[importPath]
+            }
+            // The test tools ('vitest', '@testing-library/react'…), in testing lessons.
+            if (window.__previewTestModules && window.__previewTestModules[importPath]) {
+              return window.__previewTestModules[importPath]
+            }
+            var fileKey = resolvePath(fromFolder, importPath)
+            // Importing a folder ("./features/products") means its index file.
+            if (!fileFunctions[fileKey] && fileFunctions[fileKey + '/index']) {
+              fileKey = fileKey + '/index'
+            }
+            if (mockFactories[fileKey]) {
+              return getMock(fileKey)
+            }
+            if (loadedFiles[fileKey]) {
+              return loadedFiles[fileKey].exports
+            }
+            if (!fileFunctions[fileKey]) {
+              throw new Error('Cannot find the file "' + importPath + '"')
+            }
+            var module = { exports: {} }
+            loadedFiles[fileKey] = module
+            fileFunctions[fileKey](makeRequire(folderOf(fileKey)), module, module.exports)
+            return module.exports
+          }
+        }
+
+        window.__previewDefine = function (fileName, fileFunction) {
+          fileFunctions[withoutExtension(fileName)] = fileFunction
+        }
+        window.require = makeRequire('')
+
+        // ---- The "Draws" counter ----
+        // Counts how many times each component draws (React calls it a render), and tells
+        // the app, which shows it above the preview. How: when JSX uses a component, we give
+        // React a copy of that component that first adds 1 to its count, then runs the real one.
+        var drawCounts = {} // "LikeButton" → 3
+        var isReportWaiting = false
+        var countingCopies = new WeakMap() // the learner's component → its counting copy
+
+        // Many draws happen at once, so we tell the app at most once every 50 ms.
+        function reportDraws() {
+          if (isReportWaiting) {
+            return
+          }
+          isReportWaiting = true
+          window.__previewRealSetTimeout(function () {
+            isReportWaiting = false
+            parent.postMessage({ type: 'draws', counts: drawCounts }, '*')
+          }, 50)
+        }
+
+        // Always the SAME copy for the same component. A new copy every time would look
+        // like a different component to React, and it would start it over (losing its state).
+        function getCountingCopy(component) {
+          if (countingCopies.has(component)) {
+            return countingCopies.get(component)
+          }
+          var name = component.displayName || component.name || 'Component'
+          var countingCopy = function (props, extra) {
+            drawCounts[name] = (drawCounts[name] || 0) + 1
+            reportDraws()
+            return component(props, extra)
+          }
+          // Keep the name, so React's messages still say "<LikeButton>".
+          Object.defineProperty(countingCopy, 'name', { value: name })
+          countingCopy.displayName = name
+          countingCopies.set(component, countingCopy)
+          return countingCopy
+        }
+
+        // What JSX was given: a component function, a memo(...) component, or a tag like "div".
+        function countDrawsOf(type) {
+          var isFunctionComponent = typeof type === 'function' && !(type.prototype && type.prototype.isReactComponent)
+          if (isFunctionComponent) {
+            return getCountingCopy(type)
+          }
+          // memo(Component): count the component inside it (changed once, in place).
+          var isMemo = type && typeof type === 'object' && type.$$typeof === Symbol.for('react.memo')
+          if (isMemo && typeof type.type === 'function' && !countingCopies.has(type)) {
+            type.type = getCountingCopy(type.type)
+            countingCopies.set(type, type)
+          }
+          return type
+        }
+
+        // jsx(type, props, key, …): swap only the type, pass everything else on as it is.
+        function withCounting(makeElement) {
+          return function () {
+            var allArguments = Array.prototype.slice.call(arguments)
+            allArguments[0] = countDrawsOf(allArguments[0])
+            return makeElement.apply(null, allArguments)
+          }
+        }
+
+        var realJsxRuntime = window.__previewModules['react/jsx-runtime']
+        window.__previewModules['react/jsx-runtime'] = {
+          Fragment: realJsxRuntime.Fragment,
+          jsx: withCounting(realJsxRuntime.jsx),
+          jsxs: withCounting(realJsxRuntime.jsxs)
+        }
+      })()
+    </script>
+
+    <!--
+      Also NOT run here. buildPage() below turns it into:
+        when the page has loaded, run this function with the lesson's checks.
+      It checks the learner's page and sends the results to the app.
+    -->
+    <script type="text/plain" id="checker-code">
+      (function (checks) {
+        // "h1" → "<h1>". Other selectors (like ".card p") are shown in quotes.
+        function describe(selector) {
+          if (/^[a-z][a-z0-9]*$/.test(selector)) {
+            return '<' + selector + '>'
+          }
+          return '"' + selector + '"'
+        }
+
+        // Ignore upper/lower case and extra spaces, so "Hello  World " matches "hello world".
+        function cleanText(text) {
+          return String(text).replace(/\s+/g, ' ').trim().toLowerCase()
+        }
+
+        // Shows a value the way you'd write it in code: "Sam", 5, [1,2], true.
+        function showValue(value) {
+          if (value === undefined) {
+            return 'undefined'
+          }
+          return JSON.stringify(value)
+        }
+
+        // Like JSON.stringify, but object keys are sorted, so {b:1, a:2} matches {a:2, b:1}.
+        function sortedJson(value) {
+          return JSON.stringify(value, function (key, inner) {
+            if (inner && typeof inner === 'object' && !Array.isArray(inner)) {
+              var sorted = {}
+              Object.keys(inner).sort().forEach(function (name) {
+                sorted[name] = inner[name]
+              })
+              return sorted
+            }
+            return inner
+          })
+        }
+
+        // Compares simple values, arrays and objects by their content.
+        function sameValue(actual, expected) {
+          return sortedJson(actual) === sortedJson(expected)
+        }
+
+        // Reads a top-level variable or function of the learner's code by its name.
+        // window[name] only finds "var" and "function"; new Function also finds let and const.
+        function readGlobal(name) {
+          if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name)) {
+            throw new Error('"' + name + '" is not a valid name (a mistake in the lesson file)')
+          }
+          return new Function('return typeof ' + name + ' === "undefined" ? undefined : ' + name)()
+        }
+
+        // The browser reports styles its own way ("red" becomes "rgb(255, 0, 0)").
+        // So we let the browser convert the expected value too, on a hidden test element.
+        function browserStyleValue(property, value) {
+          var testElement = document.createElement('div')
+          testElement.style.setProperty(property, value)
+          document.body.appendChild(testElement)
+          var result = getComputedStyle(testElement).getPropertyValue(property)
+          testElement.remove()
+          return result
+        }
+
+        function findAll(selector) {
+          return Array.prototype.slice.call(document.querySelectorAll(selector))
+        }
+
+        // ----- HTML and CSS checks -----
+
+        function checkElementExists(check) {
+          var count = findAll(check.selector).length
+          if (check.count !== undefined) {
+            return {
+              passed: count === check.count,
+              description: 'Page has ' + check.count + ' × ' + describe(check.selector),
+              detail: 'Found ' + count + '.'
+            }
+          }
+          return { passed: count > 0, description: 'Page has ' + describe(check.selector) }
+        }
+
+        // Passes if ANY matching element has the text.
+        function checkElementText(check) {
+          var elements = findAll(check.selector)
+          var wanted = check.text !== undefined ? check.text : check.contains
+          var expected = cleanText(wanted)
+          var passed = elements.some(function (element) {
+            var actual = cleanText(element.textContent)
+            if (check.text !== undefined) {
+              return actual === expected
+            }
+            return actual.indexOf(expected) !== -1
+          })
+          var verb = check.text !== undefined ? ' says "' : ' contains "'
+          return { passed: passed, description: describe(check.selector) + verb + wanted + '"' }
+        }
+
+        function checkAttribute(check) {
+          var passed = findAll(check.selector).some(function (element) {
+            if (!element.hasAttribute(check.name)) {
+              return false
+            }
+            if (check.value === undefined) {
+              return true
+            }
+            return element.getAttribute(check.name).trim() === String(check.value)
+          })
+          var wanted = check.value === undefined ? check.name : check.name + '="' + check.value + '"'
+          return { passed: passed, description: describe(check.selector) + ' has ' + wanted }
+        }
+
+        function checkHasClass(check) {
+          var passed = findAll(check.selector).some(function (element) {
+            return element.classList.contains(check.class)
+          })
+          return { passed: passed, description: describe(check.selector) + ' has the class "' + check.class + '"' }
+        }
+
+        function checkStyle(check) {
+          var expected = browserStyleValue(check.property, check.value)
+          var passed = findAll(check.selector).some(function (element) {
+            return getComputedStyle(element).getPropertyValue(check.property) === expected
+          })
+          return { passed: passed, description: describe(check.selector) + ' has ' + check.property + ': ' + check.value }
+        }
+
+        // ----- JavaScript checks -----
+
+        function checkFunctionReturns(check) {
+          var args = check.args || []
+          var call = check.name + '(' + args.map(showValue).join(', ') + ')'
+          var description = call + ' returns ' + showValue(check.expected)
+
+          var userFunction = readGlobal(check.name)
+          if (typeof userFunction !== 'function') {
+            return { passed: false, description: description, detail: 'There is no function called ' + check.name + ' yet.' }
+          }
+          try {
+            var actual = userFunction.apply(null, args)
+            if (sameValue(actual, check.expected)) {
+              return { passed: true, description: description }
+            }
+            return { passed: false, description: description, detail: 'It returned ' + showValue(actual) + '.' }
+          } catch (error) {
+            return { passed: false, description: description, detail: 'It crashed: ' + error.message }
+          }
+        }
+
+        function checkVariableEquals(check) {
+          var description = check.name + ' is ' + showValue(check.expected)
+          var actual
+          try {
+            actual = readGlobal(check.name)
+          } catch (error) {
+            return { passed: false, description: description, detail: error.message }
+          }
+          if (actual === undefined) {
+            return { passed: false, description: description, detail: 'There is no variable called ' + check.name + ' yet (or it has no value).' }
+          }
+          if (sameValue(actual, check.expected)) {
+            return { passed: true, description: description }
+          }
+          return { passed: false, description: description, detail: 'It is ' + showValue(actual) + '.' }
+        }
+
+        function checkConsoleIncludes(check) {
+          var expected = cleanText(check.text)
+          var passed = window.__previewConsole.some(function (line) {
+            return cleanText(line).indexOf(expected) !== -1
+          })
+          return { passed: passed, description: 'The console shows "' + check.text + '"' }
+        }
+
+        // Testing lessons: { type: tests-pass, count: 3, name: "loads" }
+        // All tests passed, there are at least `count` of them, and (if given) one whose name
+        // contains `name` exists and passed.
+        function checkTestsPass(check) {
+          var results = window.__previewTestResults || []
+          var minimum = check.count || 1
+          var description = 'All tests pass (at least ' + minimum + ')'
+          if (check.name) {
+            description = 'A test "' + check.name + '" exists and passes'
+          }
+          if (results.length < minimum) {
+            return { passed: false, description: description, detail: 'Found ' + results.length + ' test(s).' }
+          }
+          var failed = results.filter(function (result) { return !result.passed })
+          if (failed.length > 0) {
+            return { passed: false, description: description, detail: 'Failing: ' + failed.map(function (result) { return result.name }).join(', ') }
+          }
+          if (check.name) {
+            var found = results.some(function (result) { return result.name.toLowerCase().indexOf(String(check.name).toLowerCase()) !== -1 })
+            if (!found) {
+              return { passed: false, description: description, detail: 'No test has that in its name.' }
+            }
+          }
+          return { passed: true, description: description }
+        }
+
+        function checkNoErrors() {
+          var errors = window.__previewErrors
+          if (errors.length === 0) {
+            return { passed: true, description: 'Your code runs without errors' }
+          }
+          return { passed: false, description: 'Your code runs without errors', detail: 'See the red error in the console.' }
+        }
+
+        // The REAL setTimeout: the learner's page counts its own timers (see the capture
+        // code), and our waiting shouldn't count as theirs.
+        function wait(milliseconds) {
+          return new Promise(function (resolve) {
+            window.__previewRealSetTimeout(resolve, milliseconds)
+          })
+        }
+
+        // Wait until the page's timers and fetches are done (2.5 seconds at most).
+        async function waitForPendingWork() {
+          for (var tries = 0; tries < 50 && window.__previewPendingWork > 0; tries++) {
+            await wait(50)
+          }
+          await wait(50) // a moment for the code that runs right after (like .then)
+        }
+
+        // React: click something (one or more times), then run another check.
+        // "async" because React needs a moment to update the page after each click.
+        async function checkAfterClick(check) {
+          var times = check.times || 1
+          var start = 'After clicking ' + describe(check.selector)
+          if (times > 1) {
+            start += ' ' + times + ' times'
+          }
+          var element = document.querySelector(check.selector)
+          if (!element) {
+            return { passed: false, description: start, detail: 'There is no ' + describe(check.selector) + ' to click.' }
+          }
+          for (var i = 0; i < times; i++) {
+            element.click()
+            await wait(50)
+          }
+          await waitForPendingWork() // a click can start a fetch or a timer
+          var result = await runOneCheck(check.then || {})
+          return { passed: result.passed, description: start + ', ' + result.description, detail: result.detail }
+        }
+
+        // Types text into an input or textarea, like a person would.
+        // React only notices typing through the "input" event, and it watches the
+        // browser's own value setter, so we use that setter and then fire the events.
+        function typeInto(element, text) {
+          var prototype = HTMLInputElement.prototype
+          if (element instanceof HTMLTextAreaElement) {
+            prototype = HTMLTextAreaElement.prototype
+          }
+          var setValue = Object.getOwnPropertyDescriptor(prototype, 'value').set
+          setValue.call(element, text)
+          element.dispatchEvent(new Event('input', { bubbles: true }))
+          element.dispatchEvent(new Event('change', { bubbles: true }))
+        }
+
+        // Type into a box, then run another check (which can be an after-click too).
+        async function checkAfterType(check) {
+          var start = 'After typing "' + check.text + '" in ' + describe(check.selector)
+          var element = document.querySelector(check.selector)
+          if (!element) {
+            return { passed: false, description: start, detail: 'There is no ' + describe(check.selector) + ' to type in.' }
+          }
+          typeInto(element, String(check.text))
+          await wait(50)
+          await waitForPendingWork()
+          var result = await runOneCheck(check.then || {})
+          return { passed: result.passed, description: start + ', ' + result.description, detail: result.detail }
+        }
+
+        // A one-line condition written in the lesson file, e.g.
+        //   code: "return document.title === 'Count: 3'"
+        // It may also return a Promise (to wait a moment first); then we wait for its answer.
+        // If it crashes (for example because an element is missing), it simply fails.
+        async function checkCustom(check) {
+          var description = check.label || 'Custom check'
+          try {
+            var answer = await new Function(check.code)()
+            return { passed: Boolean(answer), description: description }
+          } catch (error) {
+            return { passed: false, description: description }
+          }
+        }
+
+        async function runOneCheck(check) {
+          try {
+            if (check.type === 'element-exists') return checkElementExists(check)
+            if (check.type === 'element-text') return checkElementText(check)
+            if (check.type === 'attribute') return checkAttribute(check)
+            if (check.type === 'style') return checkStyle(check)
+            if (check.type === 'has-class') return checkHasClass(check)
+            if (check.type === 'function-returns') return checkFunctionReturns(check)
+            if (check.type === 'variable-equals') return checkVariableEquals(check)
+            if (check.type === 'console-includes') return checkConsoleIncludes(check)
+            if (check.type === 'no-errors') return checkNoErrors()
+            if (check.type === 'tests-pass') return checkTestsPass(check)
+            if (check.type === 'after-click') return await checkAfterClick(check)
+            if (check.type === 'after-type') return await checkAfterType(check)
+            if (check.type === 'custom') return await checkCustom(check)
+            return { passed: false, description: 'Unknown check type "' + check.type + '" (a mistake in the lesson file)' }
+          } catch (error) {
+            return { passed: false, description: 'This check could not run: ' + error.message }
+          }
+        }
+
+        // The checks run one after another, in the lesson's order.
+        // (Order matters: an after-click check changes the page for the checks after it.)
+        async function runAllChecks() {
+          var results = []
+          for (var i = 0; i < checks.length; i++) {
+            var check = checks[i]
+            var result = await runOneCheck(check)
+            var thenMessage = check.then ? check.then.message : ''
+            results.push({
+              passed: result.passed,
+              // A lesson can give a check its own friendlier "label" to show instead.
+              description: check.label || result.description,
+              detail: result.detail || '',
+              message: check.message || thenMessage || ''
+            })
+          }
+          parent.postMessage({ type: 'checks', results: results }, '*')
+        }
+
+        // Some pages keep changing a moment AFTER they load: Tailwind writes its CSS,
+        // React draws the components, and timers and fetches finish later.
+        // So we look at the page every 50 ms, and start when nothing is waiting any more
+        // and the page stops changing (or after 3 seconds at most).
+        async function waitUntilPageSettles() {
+          var lastLength = -1
+          var stableCount = 0
+          for (var tries = 0; tries < 60 && stableCount < 2; tries++) {
+            await wait(50)
+            var length = document.documentElement.innerHTML.length
+            if (length === lastLength && window.__previewPendingWork === 0) {
+              stableCount++
+            } else {
+              stableCount = 0
+            }
+            lastLength = length
+          }
+        }
+
+        // Testing lessons: first wait for the tests to finish (see tester-code).
+        Promise.resolve(window.__previewTestsDone).then(waitUntilPageSettles).then(runAllChecks)
+      })
+    </script>
+
+    <script>
+      // A closing script tag inside the learner's code would end our script tag early.
+      // Adding a backslash ("<" + "\/script") means the same thing in JS but doesn't end the tag.
+      // (Careful: code and comments inside a script tag must never contain a real closing
+      // script tag or an HTML comment start. The browser reads those even inside JS comments.)
+      function protectScript(code) {
+        return code.replace(/<\/script/gi, '<\\/script')
+      }
+      function protectStyle(code) {
+        return code.replace(/<\/style/gi, '<\\/style')
+      }
+
+      // A script tag whose errors are reported as coming from `fileName`.
+      // The "sourceURL" line must be FIRST: after a syntax error the browser stops
+      // reading, so a sourceURL at the end would be missed.
+      function scriptTag(fileName, code) {
+        return '<script>//# sourceURL=' + fileName + '\n' + protectScript(code) + '<\/script>'
+      }
+
+      // React lessons: React itself, the tiny require(), each .jsx file, then start main.jsx.
+      function buildReactScripts(message) {
+        var moduleCode = document.getElementById('module-code').textContent
+        var tags = '<script>' + protectScript(message.reactRuntime) + '<\/script>'
+        var testFiles = message.testFiles || []
+        if (testFiles.length > 0) {
+          tags += '<script>' + protectScript(message.testRuntime) + '<\/script>'
+        }
+        tags += scriptTag('preview-modules', moduleCode)
+        message.modules.forEach(function (module) {
+          tags +=
+            '<script>__previewDefine(' + JSON.stringify(module.file) + ', function (require, module, exports) { ' +
+            '//# sourceURL=' + module.file + '\n' +
+            protectScript(module.code) +
+            '\n})<\/script>'
+        })
+        // Nothing to start if the files had syntax mistakes (the console explains them).
+        if (message.modules.length === 0) {
+          return tags
+        }
+        // Testing lessons run the tests; other lessons start the app (main.jsx / main.tsx).
+        if (testFiles.length > 0) {
+          var testerCode = document.getElementById('tester-code').textContent
+          tags += scriptTag('preview-tests', '(' + testerCode + ')(' + JSON.stringify(testFiles) + ')')
+        } else {
+          tags += scriptTag('main.jsx', 'require("./main")')
+        }
+        return tags
+      }
+
+      // message = { html, css, js, jsFile, setupCode, tailwindScript, reactRuntime, modules, checks }
+      function buildPage(message) {
+        var captureCode = document.getElementById('capture-code').textContent
+        var checkerCode = document.getElementById('checker-code').textContent
+        var checksJson = protectScript(JSON.stringify(message.checks || []))
+
+        // Tailwind lessons: the Tailwind script goes in the head, so it sees the whole page.
+        var tailwindTag = ''
+        if (message.tailwindScript) {
+          tailwindTag = '<script>' + protectScript(message.tailwindScript) + '<\/script>'
+        }
+
+        // The learner's JavaScript: plain JS (and compiled TypeScript), or React modules.
+        var learnerScripts = '<script>' + protectScript(message.setupCode || '') + '<\/script>'
+        if (message.reactRuntime) {
+          learnerScripts += buildReactScripts(message)
+        } else {
+          learnerScripts += scriptTag(message.jsFile || 'script.js', message.js)
+        }
+
+        // A lesson without HTML (like a testing lesson) still needs a <body>. Without one, the
+        // browser puts the scripts in the <head>, and code that uses document.body breaks.
+        var html = message.html
+        if (!/<body[\s>]/i.test(html)) {
+          html = '<body>' + html
+        }
+
+        // The capture and checker code go at the TOP of the page.
+        // That way a mistake in the learner's HTML (like an unclosed comment) can't hide them.
+        return (
+          '<!doctype html><html><head><meta charset="UTF-8">' +
+          '<script>' + captureCode + '<\/script>' +
+          '<script>window.addEventListener("load", function () { ' + checkerCode + '(' + checksJson + ') })<\/script>' +
+          tailwindTag +
+          '<style>' + protectStyle(message.css) + '</style>' +
+          '</head>' +
+          html +
+          learnerScripts
+        )
+      }
+
+      // The app sends { type: 'run', html, css, js, checks, … } once, right after this page loads.
+      window.addEventListener('message', function (event) {
+        if (event.source !== parent || !event.data || event.data.type !== 'run') {
+          return
+        }
+        var page = buildPage(event.data)
+        // Replace this whole page with the learner's page.
+        document.open()
+        document.write(page)
+        document.close()
+      })
+    </script>
+  </body>
+</html>

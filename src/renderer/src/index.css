@@ -1,0 +1,11 @@
+/* Loads all of Tailwind. Tailwind only keeps the classes we actually use in our files. */
+@import "tailwindcss";
+
+/* Adds the "prose" class: nice default styles for the lesson text (headings, lists, code). */
+@plugin "@tailwindcss/typography";
+
+/* Dark mode follows the Windows setting (the dark: classes in the components).
+   This line makes scrollbars and form controls follow it too. */
+:root {
+  color-scheme: light dark;
+}
