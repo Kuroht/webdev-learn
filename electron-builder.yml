@@ -1,0 +1,20 @@
+# Settings for `npm run dist`, which makes the Windows installer.
+appId: com.example.webdevlearn
+productName: Learn Web Dev
+
+directories:
+  output: dist # the installer ends up here
+
+# Only the built app goes in. Libraries used by the window are already bundled
+# inside out/ by Vite. electron-builder adds the "dependencies" from package.json
+# (only electron-store, which the main process loads) by itself.
+files:
+  - out/**/*
+  - package.json
+
+win:
+  target: nsis # a normal "Next, Next, Install" setup .exe
+
+nsis:
+  oneClick: false # let the user choose where to install
+  allowToChangeInstallationDirectory: true
